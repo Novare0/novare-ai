@@ -1,4 +1,4 @@
-# NOVARE local dataset manager v0.1
+# NOVARE local dataset manager
 
 ## Architecture
 
@@ -8,6 +8,11 @@ at:
 ```text
 cache/database/dataset_manager.sqlite3
 ```
+
+The catalog schema is currently version 2. The Dataset Collection extension
+adds collection provenance/state metadata and annotation-origin fields through
+an additive migration from schema version 1. Existing annotation rows receive
+`origin="unclassified"`; the migration does not rewrite annotation content.
 
 The existing `cache/database.py`, `cache/hashing.py`, and `cache/manager.py`
 are empty, so this implementation does not duplicate an existing database or
@@ -29,12 +34,18 @@ Python's standard-library `wave`; hashes are computed incrementally.
 - **Category**: free-form tags such as `acoustic`, `trap`, `808`, or
   `singing_with_instruments`.
 - **Interval annotation**: `start`, `end`, `component`, `label`, `annotator`,
-  and `annotation_status`. Supported components are `voice`, `melody`, `kick`,
-  `drums`, and `bass`. Overlaps are allowed, including multiple components
-  active at the same time.
+  `annotation_status`, and `origin`. Supported components are `voice`,
+  `melody`, `kick`, `drums`, and `bass`. Overlaps are allowed, including
+  multiple components active at the same time. Origins are `human_reference`,
+  `detector_output`, and `unclassified`; legacy records default to
+  `unclassified`.
 - **Annotation document**: an optional reference to an existing annotation
-  file, with its path, SHA-256, and declared format. The document is not
-  rewritten or converted.
+  file, with its path, SHA-256, declared format, and origin. The document is
+  not rewritten or converted.
+- **Collection record**: optional per-sample provenance, lifecycle state, and
+  the detector for which structural validation was recorded. See
+  [Dataset Collection](DATASET_COLLECTION.md) for accepted values and
+  transitions.
 - **Partition**: optional `development`, `validation`, or `test`; it is never
   assigned automatically. The partition belongs to unique content, so
   duplicate paths cannot be split across partitions.
@@ -48,13 +59,14 @@ is imposed.
 
 An annotation is considered an accidental duplicate when the same sample,
 exact start/end values, component, label, and annotator are submitted again.
-`add_annotation()` returns the existing record and does not change its
-`annotation_status`. Different annotators remain separate records, including
-when all interval and label values match. The status is workflow metadata, not
-part of annotation identity. Existing duplicate rows from older catalog
-versions are not deleted or migrated; a retry returns the lowest-id matching
-record. Deduplication is enforced by the manager API's serialized transaction,
-not by a unique database constraint; direct SQL writes can bypass it.
+The origin must also match. `add_annotation()` returns the existing record and
+does not change its `annotation_status`. Different annotators or origins
+remain separate records, including when all interval and label values match.
+The status is workflow metadata, not part of annotation identity. Existing
+duplicate rows from older catalog versions are not deleted or deduplicated; a
+retry returns the lowest-id matching record with the requested origin.
+Deduplication is enforced by the manager API's serialized transaction, not by
+a unique database constraint; direct SQL writes can bypass it.
 
 ## Legacy evaluator compatibility
 
@@ -141,6 +153,12 @@ changed to new audio content, that path is associated with its newly computed
 content hash; the original sample metadata and annotations remain in the
 catalog.
 
+`add_sample(..., collection_provenance=...)` is the persistence hook used by
+Dataset Collection. When this argument is provided, the supplied categories
+must use the collection's allowed category identifiers, and provenance and
+initial collection state are stored in the same transaction. Generic
+Dataset Manager registrations that omit it retain free-form categories.
+
 `DatasetManager.close()` marks the manager closed; each SQLite connection is
 scoped to one operation and is explicitly closed on success or error. A closed
 manager cannot be reused. It can be used as a context manager:
@@ -154,7 +172,13 @@ with DatasetManager("catalog.sqlite3") as catalog:
 to another partition or to `None`. Duplicates continue to share that one
 record. Reassigning after a partition has been used for training or evaluation
 can invalidate that prior split and make historical results incomparable.
-The manager never assigns partitions automatically.
+The manager never assigns partitions automatically. For a collection-managed
+sample already in `validated` or `ready` state, a changed partition is rejected
+by the manager.
+
+Likewise, `set_validation_status()` cannot downgrade a collection item in
+`validated` or `ready` state to `unvalidated` or `invalid`. These guards do not
+apply to ordinary samples that have no collection record.
 
 `find_missing_files()` reports missing audio and annotation-document paths.
 `check_integrity()` additionally checks SQLite integrity, stored audio
@@ -168,7 +192,10 @@ documents are never touched. Choose a separate output path if prior inventory
 snapshots must be retained. **The inventory is not a restorable backup**: it
 does not embed audio or external annotation-document contents and there is no
 inventory importer. It records references and hashes so those external files
-can be checked separately.
+can be checked separately. The current schema-version-1 inventory contains
+sample, interval-annotation, and annotation-document data, including annotation
+origins, but does not include Dataset Collection provenance, lifecycle state,
+or `validated_for` metadata.
 
 Relative `audio_path` and `annotation_path` arguments are interpreted relative
 to the process's current working directory, then stored as absolute resolved

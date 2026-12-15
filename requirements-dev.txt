@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Required only by the pytest-based Kick Detector v0.3 test module.
+pytest

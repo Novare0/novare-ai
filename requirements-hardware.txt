@@ -1,0 +1,3 @@
+# Optional: main.py --check tests for the PySerial module.
+# The Arduino transport module is currently an empty placeholder.
+pyserial

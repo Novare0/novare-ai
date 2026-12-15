@@ -84,7 +84,9 @@ Persisted transitions:
    This state does not by itself mean that common intervals passed review.
 4. `validated`: Dataset Validator completed for the selected detector, found
    compatible annotations for the sample, and returned a result other than
-   `NOT_READY`. `READY_WITH_WARNINGS` is retained as a warning-bearing result.
+   `NOT_READY`. `READY_WITH_WARNINGS` is accepted; `validate()` returns its
+   report and warnings to the caller, but the complete report is not persisted
+   in the catalog.
 5. `ready`: the item is validated, has an explicit partition, has a component
    category, and has an attached human reference. The sample's Dataset Manager
    validation state is also valid.

@@ -26,14 +26,33 @@ secrets/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 
 # NOVARE generated data
-cache/
-recordings/
-datasets/
+/cache/
+!/cache/
+/cache/*
+!/cache/*.py
+/recordings/
+/tests/recordings/*.json
+/datasets/
+/voice-validation-report.json
+/kick-validation-report.json
+/dataset-inventory.json
+/acoustic-drums-results.json
+/tests/annotations/voice/my-session-results.json
 *.wav
 *.mp3
 *.flac
+*.m4a
+*.ogg
+*.aac
+*.opus
 
 # Editor and OS
 .vscode/

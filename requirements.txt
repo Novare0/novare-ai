@@ -1,0 +1,2 @@
+# Runtime dependency used by audio capture, analysis, and detector modules.
+numpy
