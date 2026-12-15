@@ -1,0 +1,15 @@
+{
+  "session": "demo-session",
+  "data_status": "demonstration",
+  "detected_events": {
+    "Kick Detector v0.2": [
+      0.52,
+      0.98,
+      1.72
+    ],
+    "Kick Detector v0.3": [
+      0.49,
+      1.03
+    ]
+  }
+}

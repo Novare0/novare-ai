@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "session": "voice-schema-demo-only",
+  "data_status": "demonstration_only",
+  "duration_seconds": 2.0,
+  "source": {
+    "audio_path": "REPLACE_WITH_LOCAL_PCM_WAV.wav",
+    "provenance": "Schema illustration only; no recording or real annotation.",
+    "sha256": null
+  },
+  "segments": [
+    {
+      "start_seconds": 0.0,
+      "end_seconds": 0.75,
+      "label": "instrumental",
+      "content_type": "harmonic_instruments"
+    },
+    {
+      "start_seconds": 0.75,
+      "end_seconds": 1.5,
+      "label": "voice",
+      "content_type": "singing_with_instruments"
+    },
+    {
+      "start_seconds": 1.5,
+      "end_seconds": 2.0,
+      "label": "silence",
+      "content_type": "silence"
+    }
+  ]
+}

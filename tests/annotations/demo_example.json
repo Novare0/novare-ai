@@ -1,0 +1,11 @@
+{
+  "session": "demo-session",
+  "duration": 2.0,
+  "tolerance_ms": 80,
+  "reference_kicks": [
+    0.5,
+    1.0,
+    1.5
+  ],
+  "data_status": "demonstration"
+}
