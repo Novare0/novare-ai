@@ -4,20 +4,22 @@ Punto de entrada de la aplicación.
 """
 
 import argparse
+from dataclasses import dataclass
+import importlib
 import importlib.util
 import logging
+import os
 import platform
+from pathlib import Path
 import shutil
 import sys
+from typing import Literal
 
 from config import (
     APP_NAME,
     APP_VERSION,
     AUDIO,
-    ARDUINO,
-    CHANNELS,
     PROJECT_ROOT,
-    validate_config,
     create_runtime_directories,
 )
 
@@ -55,106 +57,155 @@ def print_section(title: str) -> None:
 # ENVIRONMENT DIAGNOSTICS
 # ============================================================
 
-def check_python() -> bool:
-    print_section("PYTHON")
+DiagnosticStatus = Literal["PASS", "WARNING", "FAIL"]
 
-    version = sys.version.split()[0]
-    print(f"Version: {version}")
-    print(f"Executable: {sys.executable}")
 
+@dataclass(frozen=True)
+class DiagnosticCheck:
+    status: DiagnosticStatus
+    subject: str
+    message: str
+
+
+def check_python() -> DiagnosticCheck:
+    version = ".".join(str(part) for part in sys.version_info[:3])
     compatible = sys.version_info >= (3, 11)
-
-    print(
-        "Status:",
-        "OK" if compatible else "UNSUPPORTED VERSION",
+    return DiagnosticCheck(
+        "PASS" if compatible else "FAIL",
+        "Python",
+        f"{version} ({sys.executable}); Python 3.11 or newer is required.",
     )
 
-    return compatible
 
+def check_numpy() -> DiagnosticCheck:
+    try:
+        importlib.import_module("numpy")
+    except Exception as exc:
+        return DiagnosticCheck("FAIL", "NumPy", f"Could not import module: {exc}")
 
-def check_dependencies() -> dict[str, bool]:
-    print_section("DEPENDENCIES")
-
-    dependencies = {
-        "numpy": "NumPy",
-        "serial": "PySerial",
-        "tkinter": "Tkinter",
-    }
-
-    results = {}
-
-    for module, label in dependencies.items():
-        available = importlib.util.find_spec(module) is not None
-        results[label] = available
-
-        status = "AVAILABLE" if available else "NOT FOUND"
-        print(f"{label}: {status}")
-
-    return results
-
-
-def check_audio_tools() -> dict[str, bool]:
-    print_section("AUDIO SYSTEM")
-
-    tools = {
-        "parec": shutil.which("parec"),
-        "pactl": shutil.which("pactl"),
-    }
-
-    results = {}
-
-    for name, path in tools.items():
-        available = path is not None
-        results[name] = available
-
-        print(
-            f"{name}: "
-            f"{'AVAILABLE' if available else 'NOT FOUND'}"
-        )
-
-    print(f"Monitor source: {AUDIO.monitor_source}")
-    print(f"Sample rate: {AUDIO.sample_rate} Hz")
-    print(f"Block size: {AUDIO.block_size} samples")
-
-    return results
-
-
-def check_hardware_config() -> None:
-    print_section("ARDUINO CONFIGURATION")
-
-    print(f"Baud rate: {ARDUINO.baud_rate}")
-    print(
-        f"USB identifier: "
-        f"{ARDUINO.vendor_id:04X}:{ARDUINO.product_id:04X}"
+    return DiagnosticCheck(
+        "PASS",
+        "NumPy",
+        "Module imports successfully.",
     )
 
-    for channel in CHANNELS:
-        print(
-            f"{channel.name.upper():8} "
-            f"| Pin D{channel.pin} "
-            f"| {channel.color}"
+
+def check_optional_module(
+    module_name: str,
+    subject: str,
+    missing_message: str,
+) -> DiagnosticCheck:
+    try:
+        available = importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        available = False
+    if available:
+        return DiagnosticCheck(
+            "PASS",
+            subject,
+            "Module is available; no hardware connection was attempted.",
+        )
+    return DiagnosticCheck("WARNING", subject, missing_message)
+
+
+def check_optional_executable(
+    executable: str,
+    subject: str,
+    missing_message: str,
+) -> DiagnosticCheck:
+    location = shutil.which(executable)
+    if location is None:
+        return DiagnosticCheck("WARNING", subject, missing_message)
+    return DiagnosticCheck(
+        "PASS",
+        subject,
+        f"Executable found at {location}; it was not invoked.",
+    )
+
+
+def check_capture_source() -> DiagnosticCheck:
+    source = AUDIO.monitor_source
+    if not isinstance(source, str) or not source.strip():
+        return DiagnosticCheck(
+            "WARNING",
+            "Capture source",
+            "No source is configured; LIVE capture will need configuration.",
+        )
+    return DiagnosticCheck(
+        "PASS",
+        "Capture source",
+        f"Configured as {source!r}; source availability was not checked.",
+    )
+
+
+def _find_linux_serial_devices() -> tuple[Path, ...]:
+    device_directory = Path("/dev")
+    patterns = ("ttyUSB*", "ttyACM*")
+    return tuple(
+        sorted(
+            {
+                path
+                for pattern in patterns
+                for path in device_directory.glob(pattern)
+            },
+            key=str,
+        )
+    )
+
+
+def check_serial_port_access() -> DiagnosticCheck:
+    if not sys.platform.startswith("linux"):
+        return DiagnosticCheck(
+            "WARNING",
+            "Serial ports",
+            f"Permission inspection is not implemented for "
+            f"{sys.platform}; no port was opened.",
         )
 
-    print("Physical connection: NOT TESTED")
+    try:
+        devices = _find_linux_serial_devices()
+    except OSError as exc:
+        return DiagnosticCheck(
+            "WARNING",
+            "Serial ports",
+            f"Could not inspect Linux device nodes: {exc}",
+        )
+    if not devices:
+        return DiagnosticCheck(
+            "WARNING",
+            "Serial ports",
+            "No USB/CDC serial device nodes were found; "
+            "no Arduino is assumed or tested.",
+        )
+
+    inaccessible = [
+        str(device)
+        for device in devices
+        if not os.access(device, os.R_OK | os.W_OK)
+    ]
+    if inaccessible:
+        return DiagnosticCheck(
+            "WARNING",
+            "Serial ports",
+            "Not accessible at the time of this check (possibly due to "
+            "permissions or a device that disappeared): "
+            + ", ".join(inaccessible)
+            + ". No port was opened, and this does not guarantee a later "
+            "connection.",
+        )
+    return DiagnosticCheck(
+        "PASS",
+        "Serial ports",
+        "Read/write access was reported at the time of this check for "
+        + ", ".join(str(device) for device in devices)
+        + ". No port was opened, and this does not guarantee a later "
+        "connection.",
+    )
 
 
-# ============================================================
-# CONFIGURATION VALIDATION
-# ============================================================
-
-def check_configuration() -> bool:
-    print_section("CONFIGURATION")
-
-    errors = validate_config()
-
-    if errors:
-        for error in errors:
-            logger.error(error)
-
-        return False
-
-    print("Configuration: VALID")
-    return True
+def print_checks(checks: tuple[DiagnosticCheck, ...]) -> None:
+    for check in checks:
+        print(f"[{check.status}] {check.subject}: {check.message}")
 
 
 # ============================================================
@@ -162,6 +213,15 @@ def check_configuration() -> bool:
 # ============================================================
 
 def run_diagnostics() -> bool:
+    previous_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return _run_diagnostics()
+    finally:
+        sys.dont_write_bytecode = previous_dont_write_bytecode
+
+
+def _run_diagnostics() -> bool:
     print_header()
 
     print_section("SYSTEM")
@@ -169,49 +229,57 @@ def run_diagnostics() -> bool:
     print(f"Architecture: {platform.machine()}")
     print(f"Project: {PROJECT_ROOT}")
 
-    python_ok = check_python()
-    dependencies = check_dependencies()
-    audio_tools = check_audio_tools()
+    print_section("CORE (required)")
+    core_checks = (check_python(), check_numpy())
+    print_checks(core_checks)
 
-    check_hardware_config()
-    config_ok = check_configuration()
+    print_section("AUDIO LIVE (optional)")
+    audio_checks = (
+        check_optional_executable(
+            "parec",
+            "parec",
+            "Not found; LIVE audio capture is unavailable.",
+        ),
+        check_optional_executable(
+            "pactl",
+            "pactl",
+            "Not found; audio-source inspection is unavailable.",
+        ),
+        check_capture_source(),
+        DiagnosticCheck(
+            "WARNING",
+            "LIVE capture",
+            "Not tested; executable presence and source configuration "
+            "do not prove capture works.",
+        ),
+    )
+    print_checks(audio_checks)
 
-    print_section("SUMMARY")
+    print_section("HARDWARE (optional)")
+    hardware_checks = (
+        check_optional_module(
+            "serial",
+            "PySerial",
+            "Not installed; serial-library features are unavailable.",
+        ),
+        check_serial_port_access(),
+        DiagnosticCheck(
+            "WARNING",
+            "Arduino transport",
+            "Not implemented; no device connection was attempted.",
+        ),
+    )
+    print_checks(hardware_checks)
 
-    required_checks = {
-        "Python": python_ok,
-        "Configuration": config_ok,
-        "NumPy": dependencies["NumPy"],
-        "PySerial": dependencies["PySerial"],
-        "parec": audio_tools["parec"],
-    }
-
-    for name, passed in required_checks.items():
-        print(f"{name:16}: {'OK' if passed else 'MISSING / ERROR'}")
-
-    # Tkinter y pactl se muestran como diagnósticos adicionales.
-    optional_checks = {
-        "Tkinter": dependencies["Tkinter"],
-        "pactl": audio_tools["pactl"],
-    }
-
-    for name, passed in optional_checks.items():
-        print(f"{name:16}: {'OK' if passed else 'OPTIONAL / MISSING'}")
-
-    success = all(required_checks.values())
-
-    print()
-    print("=" * 48)
-
-    if success:
-        print("  NOVARE AI INITIAL CHECK PASSED")
-    else:
-        print("  NOVARE AI CHECK FOUND PROBLEMS")
-
-    print("=" * 48)
-    print()
-
-    return success
+    core_ok = all(check.status == "PASS" for check in core_checks)
+    print_section("RESULT")
+    print(
+        f"[{'PASS' if core_ok else 'FAIL'}] Core requirements "
+        f"{'are met.' if core_ok else 'are not met.'}"
+    )
+    if core_ok:
+        print("Optional warnings do not prevent core analysis from running.")
+    return core_ok
 
 
 # ============================================================
@@ -232,11 +300,10 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        create_runtime_directories()
-
         if args.check:
             return 0 if run_diagnostics() else 1
 
+        create_runtime_directories()
         print_header()
         print("NOVARE AI core initialized.")
         print("No audio capture or hardware connection started yet.")

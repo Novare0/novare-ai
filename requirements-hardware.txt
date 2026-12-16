@@ -1,3 +1,3 @@
-# Optional: main.py --check tests for the PySerial module.
+# Optional: PySerial is reported by the hardware diagnostics only.
 # The Arduino transport module is currently an empty placeholder.
 pyserial

@@ -1,4 +1,4 @@
-# NOVARE Dataset Validation Workflow v0.1.1
+# NOVARE Dataset Validation Workflow v0.2.0
 
 ## Purpose and safety
 
@@ -26,6 +26,7 @@ with DatasetManager("cache/database/dataset_manager.sqlite3") as manager:
         detector="voice",
         dataset_id="manual-voice-validation",
         require_partition=True,
+        strict_source_isolation=True,
     )
     print(report.result)
     print(report.categories_available)
@@ -40,10 +41,14 @@ optional caller-provided identifier; by default the database filename stem is
 used. `require_partition` defaults to `True`. `required_categories` can
 override Voice's recommended categories; Kick has no default category
 requirement because its reference-event schema has no content-type field.
+`strict_source_isolation` defaults to `False`: normal mode warns for samples
+without a valid recording-group membership; strict mode fails in that case.
 
 `ValidationReport` exposes the overall result, file-integrity records,
-partition and validation-state distributions, available/missing categories,
-detector annotation coverage, and individual `ValidationIssue` checks.
+sample-partition and recording-group-partition distributions, group and
+ungrouped-sample counts, validation-state distributions, available/missing
+categories, detector annotation coverage, and individual `ValidationIssue`
+checks.
 `report.problems`, `report.warnings`, and `report.skipped` filter the checks by
 status.
 
@@ -51,6 +56,7 @@ status.
 
 ```bash
 python -m dataset.validator --detector voice
+python -m dataset.validator --detector voice --strict-source-isolation
 python -m dataset.validator \
   --detector kick \
   --database cache/database/dataset_manager.sqlite3 \
@@ -107,6 +113,12 @@ the requested evaluation.
 - Partitions must be one of `development`, `validation`, or `test`. Missing
   assignments fail by default when preparing an evaluation. No split is
   inferred or assigned.
+- Recording-group membership is checked independently of exact-file SHA-256.
+  Missing/invalid memberships warn in normal mode and fail in strict source
+  isolation mode. A group partition mismatch or cross-partition membership
+  fails validation in either mode.
+- The report keeps `partition_distribution` as sample counts and separately
+  reports `recording_group_partition_distribution` as group counts.
 - Sample validation state `invalid` fails; `unvalidated` warns. These states
   are reported, not changed.
 

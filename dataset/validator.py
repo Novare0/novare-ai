@@ -23,13 +23,15 @@ from dataset.manager import (
     DatasetManager,
     FileIntegrity,
     IntegrityReport,
+    RecordingGroup,
+    RecordingGroupMember,
     Sample,
 )
 from tests.kick_evaluator import load_annotations as load_kick_annotations
 from tests.voice_evaluator import load_voice_annotations
 
 
-VALIDATOR_VERSION = "0.1.1"
+VALIDATOR_VERSION = "0.2.0"
 OVERALL_STATUSES = frozenset({"READY", "READY_WITH_WARNINGS", "NOT_READY"})
 CHECK_STATUSES = frozenset({"PASS", "WARNING", "FAIL", "SKIPPED"})
 DETECTORS = frozenset({"voice", "kick"})
@@ -75,6 +77,9 @@ class ValidationReport:
     result: str
     total_samples: int
     partition_distribution: Mapping[str, int]
+    recording_group_count: int
+    recording_group_partition_distribution: Mapping[str, int]
+    ungrouped_sample_count: int
     sample_validation_status_counts: Mapping[str, int]
     annotation_status_counts: Mapping[str, int]
     file_integrity: tuple[Mapping[str, Any], ...]
@@ -109,6 +114,11 @@ class ValidationReport:
             "result": self.result,
             "total_samples": self.total_samples,
             "partition_distribution": dict(self.partition_distribution),
+            "recording_group_count": self.recording_group_count,
+            "recording_group_partition_distribution": dict(
+                self.recording_group_partition_distribution
+            ),
+            "ungrouped_sample_count": self.ungrouped_sample_count,
             "sample_validation_status_counts": dict(
                 self.sample_validation_status_counts
             ),
@@ -184,6 +194,7 @@ class DatasetValidator:
         *,
         dataset_id: str | None = None,
         require_partition: bool = True,
+        strict_source_isolation: bool = False,
         required_categories: Iterable[str] | None = None,
     ) -> ValidationReport:
         """Validate all catalog samples for a detector evaluation.
@@ -195,6 +206,8 @@ class DatasetValidator:
         detector_name = self._normalize_detector(detector)
         if not isinstance(require_partition, bool):
             raise ValueError("require_partition must be boolean.")
+        if not isinstance(strict_source_isolation, bool):
+            raise ValueError("strict_source_isolation must be boolean.")
         categories_required = self._normalize_categories(
             detector_name,
             required_categories,
@@ -219,6 +232,14 @@ class DatasetValidator:
         detector_compatibility = "not_requested"
 
         samples = self._list_samples()
+        recording_groups = self._catalog_call(
+            "list_recording_groups",
+            self.manager.list_recording_groups,
+        )
+        recording_group_members = self._catalog_call(
+            "list_recording_group_members",
+            self.manager.list_recording_group_members,
+        )
 
         if not samples:
             checks.append(
@@ -244,6 +265,18 @@ class DatasetValidator:
             require_partition=require_partition,
             sample_status_counts=sample_status_counts,
             categories_available=categories_available,
+        )
+        (
+            recording_group_partition_distribution,
+            recording_group_count,
+            ungrouped_sample_count,
+        ) = self._validate_recording_lineage(
+            samples,
+            recording_groups,
+            recording_group_members,
+            checks,
+            require_partition=require_partition,
+            strict_source_isolation=strict_source_isolation,
         )
         integrity_results = self._validate_files(samples, checks)
         annotation_status_counts = self._validate_common_annotations(
@@ -314,6 +347,11 @@ class DatasetValidator:
             detector_compatibility=detector_compatibility,
             samples=samples,
             partition_distribution=partition_distribution,
+            recording_group_count=recording_group_count,
+            recording_group_partition_distribution=(
+                recording_group_partition_distribution
+            ),
+            ungrouped_sample_count=ungrouped_sample_count,
             sample_status_counts=sample_status_counts,
             annotation_status_counts=annotation_status_counts,
             integrity_results=integrity_results,
@@ -321,6 +359,272 @@ class DatasetValidator:
             categories_missing=categories_missing,
             detector_coverage=detector_coverage,
             checks=checks,
+        )
+
+    @staticmethod
+    def _validate_recording_lineage(
+        samples: Sequence[Sample],
+        recording_groups: Sequence[RecordingGroup],
+        members: Sequence[RecordingGroupMember],
+        checks: list[ValidationIssue],
+        *,
+        require_partition: bool,
+        strict_source_isolation: bool,
+    ) -> tuple[dict[str, int], int, int]:
+        group_distribution = {
+            partition: 0 for partition in sorted(DATASET_PARTITIONS)
+        }
+        group_distribution["unassigned"] = 0
+        group_distribution["invalid"] = 0
+        sample_by_id = {sample.id: sample for sample in samples}
+        group_by_id = {group.id: group for group in recording_groups}
+        members_by_group: dict[int, list[RecordingGroupMember]] = {}
+        members_by_sample: dict[int, list[RecordingGroupMember]] = {}
+        invalid_members: list[dict[str, Any]] = []
+
+        for group in recording_groups:
+            if group.partition is None:
+                group_distribution["unassigned"] += 1
+            elif group.partition in DATASET_PARTITIONS:
+                group_distribution[group.partition] += 1
+            else:
+                group_distribution["invalid"] += 1
+
+        for member in members:
+            members_by_group.setdefault(
+                member.recording_group_id,
+                [],
+            ).append(member)
+            members_by_sample.setdefault(member.sample_id, []).append(member)
+            if member.sample_id not in sample_by_id:
+                invalid_members.append(
+                    {
+                        "sample_id": member.sample_id,
+                        "recording_group_id": member.recording_group_id,
+                        "reason": "sample_missing",
+                    }
+                )
+            elif member.recording_group_id not in group_by_id:
+                invalid_members.append(
+                    {
+                        "sample_id": member.sample_id,
+                        "recording_group_id": member.recording_group_id,
+                        "reason": "recording_group_missing",
+                    }
+                )
+            if member.role not in {"original", "derived"}:
+                invalid_members.append(
+                    {
+                        "sample_id": member.sample_id,
+                        "recording_group_id": member.recording_group_id,
+                        "reason": "role_invalid",
+                        "role": member.role,
+                    }
+                )
+
+        duplicate_memberships = [
+            {
+                "sample_id": sample_id,
+                "recording_group_ids": [
+                    member.recording_group_id for member in sample_members
+                ],
+            }
+            for sample_id, sample_members in members_by_sample.items()
+            if len(sample_members) > 1
+        ]
+        if duplicate_memberships:
+            invalid_members.extend(
+                {
+                    **item,
+                    "reason": "sample_has_multiple_groups",
+                }
+                for item in duplicate_memberships
+            )
+        if invalid_members:
+            checks.append(
+                ValidationIssue(
+                    "FAIL",
+                    "recording_group_membership_invalid",
+                    "Recording-group memberships reference missing records, "
+                    "use invalid roles, or associate a sample more than once.",
+                    details={"memberships": invalid_members},
+                )
+            )
+        else:
+            checks.append(
+                ValidationIssue(
+                    "PASS",
+                    "recording_group_membership_valid",
+                    "Recording-group memberships are structurally valid.",
+                    details={"member_count": len(members)},
+                )
+            )
+
+        known_sample_ids = {
+            member.sample_id
+            for member in members
+            if member.sample_id in sample_by_id
+            and member.recording_group_id in group_by_id
+            and member.role in {"original", "derived"}
+            and len(members_by_sample[member.sample_id]) == 1
+        }
+        ungrouped_sample_ids = sorted(
+            set(sample_by_id) - known_sample_ids
+        )
+        if ungrouped_sample_ids:
+            checks.append(
+                ValidationIssue(
+                    "FAIL" if strict_source_isolation else "WARNING",
+                    "recording_lineage_unknown",
+                    "Some samples have no valid, known recording-group membership.",
+                    required_for_readiness=strict_source_isolation,
+                    details={"sample_ids": ungrouped_sample_ids},
+                )
+            )
+        else:
+            checks.append(
+                ValidationIssue(
+                    "PASS",
+                    "recording_lineage_known",
+                    "Every sample has exactly one valid recording-group membership.",
+                    details={"sample_count": len(samples)},
+                )
+            )
+
+        groups_without_partition: list[int] = []
+        unassigned_groups_with_members: list[int] = []
+        empty_unassigned_groups: list[int] = []
+        groups_with_partition_mismatch: list[dict[str, Any]] = []
+        groups_with_partition_contamination: list[dict[str, Any]] = []
+        for group in recording_groups:
+            group_members = [
+                member
+                for member in members_by_group.get(group.id, ())
+                if (
+                    member.sample_id in sample_by_id
+                    and member.role in {"original", "derived"}
+                )
+            ]
+            if group.partition is None:
+                groups_without_partition.append(group.id)
+                if group_members:
+                    unassigned_groups_with_members.append(group.id)
+                else:
+                    empty_unassigned_groups.append(group.id)
+            elif group.partition not in DATASET_PARTITIONS:
+                continue
+
+            partitions = {
+                sample_by_id[member.sample_id].partition
+                for member in group_members
+            }
+            mismatched_members = [
+                {
+                    "sample_id": member.sample_id,
+                    "sample_partition": sample_by_id[member.sample_id].partition,
+                }
+                for member in group_members
+                if (
+                    sample_by_id[member.sample_id].partition is None
+                    or sample_by_id[member.sample_id].partition != group.partition
+                )
+            ]
+            if mismatched_members:
+                groups_with_partition_mismatch.append(
+                    {
+                        "recording_group_id": group.id,
+                        "group_partition": group.partition,
+                        "members": mismatched_members,
+                    }
+                )
+            valid_member_partitions = partitions & DATASET_PARTITIONS
+            if len(valid_member_partitions) > 1:
+                groups_with_partition_contamination.append(
+                    {
+                        "recording_group_id": group.id,
+                        "partitions": sorted(
+                            valid_member_partitions
+                        ),
+                        "sample_ids": sorted(
+                            member.sample_id for member in group_members
+                        ),
+                    }
+                )
+
+        if unassigned_groups_with_members:
+            required = require_partition or strict_source_isolation
+            checks.append(
+                ValidationIssue(
+                    "FAIL" if required else "WARNING",
+                    "recording_group_partition_unassigned",
+                    "Recording groups with members need an explicit partition.",
+                    required_for_readiness=required,
+                    details={
+                        "recording_group_ids": unassigned_groups_with_members
+                    },
+                )
+            )
+        elif not groups_without_partition:
+            checks.append(
+                ValidationIssue(
+                    "PASS",
+                    "recording_group_partition_assignment",
+                    "All recording groups have an explicit partition.",
+                    details={"distribution": group_distribution},
+                )
+            )
+        if empty_unassigned_groups:
+            checks.append(
+                ValidationIssue(
+                    "WARNING",
+                    "recording_group_partition_unassigned",
+                    "Empty recording groups have no partition yet.",
+                    required_for_readiness=False,
+                    details={"recording_group_ids": empty_unassigned_groups},
+                )
+            )
+
+        if groups_with_partition_mismatch:
+            checks.append(
+                ValidationIssue(
+                    "FAIL",
+                    "recording_group_partition_inconsistent",
+                    "A sample partition differs from its recording group's "
+                    "canonical partition.",
+                    details={"groups": groups_with_partition_mismatch},
+                )
+            )
+        if groups_with_partition_contamination:
+            checks.append(
+                ValidationIssue(
+                    "FAIL",
+                    "recording_group_partition_contamination",
+                    "Samples from the same recording group appear in multiple "
+                    "partitions.",
+                    details={"groups": groups_with_partition_contamination},
+                )
+            )
+
+        invalid_group_partitions = [
+            group.id
+            for group in recording_groups
+            if group.partition is not None
+            and group.partition not in DATASET_PARTITIONS
+        ]
+        if invalid_group_partitions:
+            checks.append(
+                ValidationIssue(
+                    "FAIL",
+                    "recording_group_partition_invalid",
+                    "Recording groups contain unsupported partition values.",
+                    details={"recording_group_ids": invalid_group_partitions},
+                )
+            )
+
+        return (
+            group_distribution,
+            len(recording_groups),
+            len(ungrouped_sample_ids),
         )
 
     @staticmethod
@@ -1148,6 +1452,9 @@ class DatasetValidator:
         detector_compatibility: str,
         samples: Sequence[Sample],
         partition_distribution: Mapping[str, int],
+        recording_group_count: int,
+        recording_group_partition_distribution: Mapping[str, int],
+        ungrouped_sample_count: int,
         sample_status_counts: Mapping[str, int],
         annotation_status_counts: Mapping[str, int],
         integrity_results: Sequence[Mapping[str, Any]],
@@ -1177,6 +1484,11 @@ class DatasetValidator:
             result=result,
             total_samples=len(samples),
             partition_distribution=dict(partition_distribution),
+            recording_group_count=recording_group_count,
+            recording_group_partition_distribution=dict(
+                recording_group_partition_distribution
+            ),
+            ungrouped_sample_count=ungrouped_sample_count,
             sample_validation_status_counts=dict(sample_status_counts),
             annotation_status_counts=dict(annotation_status_counts),
             file_integrity=tuple(dict(item) for item in integrity_results),
@@ -1225,6 +1537,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Report unassigned samples as warnings instead of failures.",
     )
+    parser.add_argument(
+        "--strict-source-isolation",
+        action="store_true",
+        help="Fail validation when samples lack known recording-group lineage.",
+    )
     return parser
 
 
@@ -1246,6 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
             detector=args.detector,
             dataset_id=args.dataset_id,
             require_partition=not args.allow_unpartitioned,
+            strict_source_isolation=args.strict_source_isolation,
         )
         if args.output is not None:
             path = validator.export_json(report, args.output)

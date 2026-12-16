@@ -9,10 +9,11 @@ at:
 cache/database/dataset_manager.sqlite3
 ```
 
-The catalog schema is currently version 2. The Dataset Collection extension
-adds collection provenance/state metadata and annotation-origin fields through
-an additive migration from schema version 1. Existing annotation rows receive
-`origin="unclassified"`; the migration does not rewrite annotation content.
+The catalog schema is currently version 4. Additive migrations add collection
+provenance/state metadata and annotation-origin fields, then recording groups
+and their member table. Existing annotation rows receive
+`origin="unclassified"`; existing samples remain ungrouped and retain their
+partition values.
 
 The existing `cache/database.py`, `cache/hashing.py`, and `cache/manager.py`
 are empty, so this implementation does not duplicate an existing database or
@@ -46,9 +47,15 @@ Python's standard-library `wave`; hashes are computed incrementally.
   the detector for which structural validation was recorded. See
   [Dataset Collection](DATASET_COLLECTION.md) for accepted values and
   transitions.
+- **Recording group**: an explicit source-level grouping that can exist without
+  storing the original WAV. Each sample has at most one membership, with role
+  `original` or `derived`. A missing membership means lineage is unknown; no
+  legacy associations are inferred.
 - **Partition**: optional `development`, `validation`, or `test`; it is never
-  assigned automatically. The partition belongs to unique content, so
-  duplicate paths cannot be split across partitions.
+  assigned automatically. For grouped samples, the group's partition is
+  authoritative and `samples.partition` is synchronized as a compatibility
+  mirror. Ungrouped samples continue to use their sample partition. Grouped
+  samples cannot be reassigned individually.
 - **Validation state**: sample status `unvalidated`, `valid`, or `invalid`;
   interval annotation status `draft`, `reviewed`, `validated`, or `rejected`.
 
@@ -97,6 +104,10 @@ print(sample.sha256, sample.duration_seconds, registration.duplicate_content)
 
 catalog.set_partition(sample.id, "development")
 catalog.set_validation_status(sample.id, "valid")
+group = catalog.create_recording_group(partition="development")
+catalog.associate_sample_with_recording_group(
+    sample.id, group.id, role="original"
+)
 
 catalog.add_annotation(
     sample.id,
@@ -168,13 +179,29 @@ with DatasetManager("catalog.sqlite3") as catalog:
     samples = catalog.list_samples()
 ```
 
-`set_partition()` explicitly moves a content record from its current partition
-to another partition or to `None`. Duplicates continue to share that one
-record. Reassigning after a partition has been used for training or evaluation
-can invalidate that prior split and make historical results incomparable.
-The manager never assigns partitions automatically. For a collection-managed
-sample already in `validated` or `ready` state, a changed partition is rejected
-by the manager.
+`create_recording_group()`, `get_recording_group()`,
+`list_recording_groups()`, `associate_sample_with_recording_group()`,
+`get_recording_group_member()`, and `list_recording_group_members()` are the
+public recording-lineage APIs. `set_recording_group_partition()` changes a
+group and all of its members in one `BEGIN IMMEDIATE` transaction. It rejects
+inconsistent member data and refuses a changed partition if any member is
+already `validated` or `ready`.
+
+`set_partition()` explicitly moves an ungrouped content record from its
+current partition to another partition or to `None`. Duplicates continue to
+share that one record. For grouped samples, it accepts only the group's current
+partition; use `set_recording_group_partition()` to move the group. The manager
+never assigns partitions automatically.
+When associating a sample whose partition is already set, first explicitly set
+the group's partition to the same value. An unassigned sample linked to an
+already-partitioned group inherits that explicit group partition.
+
+SQLite triggers also reject changing a group's partition when a member is
+`validated` or `ready`, reject deleting a group that still has members, and
+remove membership rows when a sample is deleted. Manager connections enable
+foreign-key enforcement. Any external SQLite connection must also execute
+`PRAGMA foreign_keys=ON`; the triggers defensively preserve recording-group
+membership behavior even when that pragma is omitted.
 
 Likewise, `set_validation_status()` cannot downgrade a collection item in
 `validated` or `ready` state to `unvalidated` or `invalid`. These guards do not

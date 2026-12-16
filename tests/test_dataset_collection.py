@@ -192,9 +192,12 @@ class TestDatasetCollection(unittest.TestCase):
             categories=("kick",),
         )
         with self.assertRaisesRegex(ValueError, "human-reference annotation"):
-            self.manager._set_collection_state(item.sample.id, "annotated")
-        with self.assertRaisesRegex(ValueError, "Invalid collection state transition"):
-            self.manager._set_collection_state(item.sample.id, "ready")
+            self.manager.transition_collection_state(item.sample.id, "annotated")
+        with self.assertRaisesRegex(
+            ValueError,
+            "Invalid collection state transition",
+        ):
+            self.manager.transition_collection_state(item.sample.id, "ready")
 
         annotation = self.collection.add_common_annotation(
             item.sample.id,
@@ -211,7 +214,88 @@ class TestDatasetCollection(unittest.TestCase):
             "annotated",
         )
         with self.assertRaisesRegex(ValueError, "detector must be specified"):
-            self.manager._set_collection_state(item.sample.id, "validated")
+            self.manager.transition_collection_state(item.sample.id, "validated")
+
+    def test_public_state_transition_persists_and_rejects_invalid_edges(self):
+        item = self.collection.import_audio(
+            self.write_wav(self.root / "public-transition.wav"),
+            categories=("kick",),
+        )
+
+        transitioned = self.manager.transition_collection_state(
+            item.sample.id,
+            "rejected",
+        )
+        self.assertEqual(transitioned.state, "rejected")
+        self.assertEqual(
+            self.manager.get_sample(item.sample.id).validation_status,
+            "invalid",
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "Invalid collection state transition",
+        ):
+            self.manager.transition_collection_state(item.sample.id, "categorized")
+        with self.assertRaisesRegex(ValueError, "state must be one of"):
+            self.manager.transition_collection_state(item.sample.id, "pending_review")
+        self.assertEqual(
+            self.manager.get_collection_metadata(item.sample.id).state,
+            "rejected",
+        )
+
+        self.manager.close()
+        reopened = DatasetManager(self.root / "collection.sqlite3")
+        self.addCleanup(reopened.close)
+        self.assertEqual(
+            reopened.get_collection_metadata(item.sample.id).state,
+            "rejected",
+        )
+        self.assertEqual(
+            reopened.get_sample(item.sample.id).validation_status,
+            "invalid",
+        )
+
+    def test_public_state_transition_rolls_back_partial_updates(self):
+        item = self.collection.import_audio(
+            self.write_wav(self.root / "transition-rollback.wav"),
+            categories=("kick",),
+        )
+        with self.manager._connection() as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER fail_collection_state_update
+                BEFORE UPDATE ON collection_records
+                WHEN OLD.state = 'categorized' AND NEW.state = 'rejected'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced state update failure');
+                END
+                """
+            )
+
+        with self.assertRaisesRegex(
+            sqlite3.IntegrityError,
+            "forced state update failure",
+        ):
+            self.manager.transition_collection_state(item.sample.id, "rejected")
+
+        metadata = self.manager.get_collection_metadata(item.sample.id)
+        sample = self.manager.get_sample(item.sample.id)
+        self.assertEqual(metadata.state, "categorized")
+        self.assertIsNone(metadata.validated_for)
+        self.assertEqual(sample.validation_status, "unvalidated")
+
+    def test_collection_rejection_uses_manager_transition_api(self):
+        item = self.collection.import_audio(
+            self.write_wav(self.root / "collection-reject.wav"),
+        )
+
+        rejected = self.collection.reject(item.sample.id)
+
+        self.assertEqual(rejected.state, "rejected")
+        self.assertEqual(
+            self.manager.get_sample(item.sample.id).validation_status,
+            "invalid",
+        )
 
     def test_partition_changes_warn_and_do_not_split_duplicate_content(self):
         first_path = self.write_wav(self.root / "partition-a.wav")
@@ -486,11 +570,23 @@ class TestDatasetCollection(unittest.TestCase):
                 "SELECT origin, annotator FROM annotations WHERE id = 1"
             ).fetchone()
 
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 4)
         self.assertIn("origin", annotation_columns)
         self.assertIn("origin", document_columns)
         self.assertEqual(preserved, ("unclassified", "legacy"))
         self.assertIsNone(migrated.get_collection_metadata(1))
+        self.assertEqual(migrated.list_recording_groups(), ())
+        self.assertIsNone(migrated.get_recording_group_member(1))
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            trigger_names = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger'"
+                )
+            }
+        self.assertIn("recording_group_partition_state_guard", trigger_names)
+        self.assertIn("recording_group_delete_guard", trigger_names)
+        self.assertIn("recording_group_member_sample_cascade", trigger_names)
 
     def test_collection_resource_lifecycle_does_not_close_borrowed_manager(self):
         item = self.collection.import_audio(

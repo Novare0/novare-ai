@@ -13,10 +13,12 @@ ground-truth annotations, download data, or alter detector behavior.
 - `DatasetManager` remains the only persistence layer. Sample hashes, WAV
   metadata, paths, categories, partitions, common intervals, and annotation
   documents stay in the existing catalog.
-- A non-destructive SQLite schema migration adds a `collection_records` table
-  and an `origin` field to common annotations and annotation-document records.
-  The catalog schema version advances from 1 to 2. Existing annotation records
-  receive `origin="unclassified"`; they are not relabeled or deleted.
+- Additive SQLite migrations add a `collection_records` table and an `origin`
+  field to common annotations and annotation-document records, then add
+  recording groups, member relationships, and lineage-integrity triggers. The
+  catalog schema advances to version 4. Existing annotation records receive
+  `origin="unclassified"`; existing samples are not assigned to recording
+  groups.
 - Provenance is stored once per unique content record, matching the manager's
   SHA-256 deduplication behavior. Registering identical content with conflicting
   provenance is rejected.
@@ -48,7 +50,16 @@ Additional operations:
   returns a transient `ImportCandidate` in the `imported` state. It does not
   create a database record.
 - `register(candidate, categories=(), partition=None)` persists the candidate
-  through `DatasetManager.add_sample()`.
+  through `DatasetManager.add_sample()`. It can also receive
+  `recording_group_id` and `lineage_role="original"|"derived"`; the association
+  is part of the same transaction as the import.
+- `create_recording_group(partition=None)` creates a group even when the
+  original WAV is not stored. `associate_sample_with_recording_group(...)`
+  links an existing collection item. A sample can have only one group; a
+  conflicting association is rejected.
+- `assign_recording_group_partition(group_id, partition)` explicitly changes
+  the partition for the whole group. A grouped sample cannot be reassigned
+  independently through `assign_partition`.
 - `get(sample_id)` and `get_by_hash(sha256)` retrieve collection-managed items.
 - `add_categories(sample_id, categories)` adds allowed labels; removal is not
   offered in v0.1.
@@ -63,6 +74,8 @@ Additional operations:
 - `validate(sample_id, detector=...)` delegates to `DatasetValidator`. Because
   that validator evaluates the complete catalog, failures in another catalog
   sample also prevent this item from advancing.
+  Pass `strict_source_isolation=True` to require known recording-group
+  membership for every sample.
 - `mark_ready(sample_id)` succeeds only after validation and required collection
   metadata checks. `reject(sample_id)` is terminal.
 
@@ -144,12 +157,25 @@ The manager deduplicates byte-identical content by SHA-256 and therefore keeps
 all identical paths in one sample record and one partition. Collection
 operations reject assigning that same content to conflicting partitions.
 
-The current data model cannot relate byte-different excerpts to their original
-recording. Consequently, it cannot automatically enforce that fragments of one
-recording stay in one partition. Users must keep such fragments together
-manually. A future additive `recording_group_id` shared by related samples is
-the minimal safe extension; filenames or path similarity are not used as
-heuristics in v0.1.
+`recording_groups` stores the canonical partition for related samples, while
+`recording_group_members` associates each sample with at most one group and a
+role (`original` or `derived`). `samples.partition` remains synchronized as a
+compatibility mirror for grouped samples; assigning a partition to one member
+is rejected, and explicit group reassignment updates all members atomically.
+The database guards grouped-sample partition writes.
+SQLite also blocks changing the partition of a group containing validated or
+ready items. Deleting a group with members is rejected; deleting a sample
+removes its membership, preserving the existing `ON DELETE` policy.
+Connections opened outside Dataset Manager should enable
+`PRAGMA foreign_keys=ON`.
+
+Samples without a membership have unknown lineage. Schema migration does not
+infer groups from paths, names, provenance categories, or fragment hashes.
+Normal validation reports unknown lineage as a warning; strict source
+isolation fails until every sample has a valid group. Groups may exist without
+the original WAV being stored. If a sample already has a partition, its group
+must be assigned that same partition explicitly before association; an
+unassigned sample linked to an assigned group inherits the group's partition.
 
 ## Validation and known limitations
 
@@ -168,7 +194,8 @@ Known limitations:
   must be resolved outside the current API.
 - Categories can be added before annotation, but cannot be removed or edited
   after annotation begins.
-- No recording-lineage key exists for derived fragments.
+- A group records source identity only after an explicit association; the
+  system does not determine whether user-supplied lineage is factually correct.
 - A valid structure does not prove legal rights, annotation correctness, or
   detector performance.
 - A `ready` state records successful validation at the time of its transition;

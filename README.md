@@ -109,11 +109,10 @@ placeholders; their presence does not indicate implemented functionality.
 - `parec` is a system executable required to start live audio capture; its
   availability depends on the local PulseAudio/PipeWire setup.
 - PySerial is not required by the audio-analysis or dataset modules. It is
-  checked by `main.py --check` as a hardware-related diagnostic; because that
-  check is required for a successful diagnostic result, its absence can make
-  the command exit with a failure status. The Arduino transport is not yet
-  implemented. Install PySerial only if needed for that diagnostic, using
-  `requirements-hardware.txt`.
+  checked by `main.py --check` as an optional hardware diagnostic. Its absence
+  produces a warning and does not fail the core check. The Arduino transport
+  is not yet implemented. Install PySerial only if needed for that diagnostic,
+  using `requirements-hardware.txt`.
 - `pactl` and Tkinter are optional diagnostics. Tkinter is part of Python's
   standard library when provided by the system build.
 - `pytest` is used by `tests/test_kick_v03.py`; most other tests use the
@@ -150,8 +149,16 @@ python main.py --check
 
 `python main.py` initializes runtime directories and prints a startup message;
 it does not begin audio capture or hardware communication. `--check` reports
-environment/configuration diagnostics. A successful diagnostic does not test
-physical Arduino connectivity.
+separate core, LIVE audio, and hardware results using `PASS`, `WARNING`, and
+`FAIL`. On normal completion, it exits non-zero only when a core requirement
+(Python 3.11+ or NumPy) fails. Missing optional tools do not block the core
+check.
+
+Unlike normal startup, `python main.py --check` does not create directories,
+databases, or files. It does not start capture, query or verify the configured
+audio source, or open serial ports. `parec` availability is only an executable
+check; a passing result does not prove a working audio stream or Arduino
+connection.
 
 Inspect the Dataset Validator CLI:
 
@@ -208,7 +215,8 @@ python -m unittest \
   tests.test_voice_evaluator \
   tests.test_kick_evaluator \
   tests.test_live_event_recorder \
-  tests.test_smoothing
+  tests.test_smoothing \
+  tests.test_diagnostics
 ```
 
 Run the pytest-based Kick v0.3 tests separately after installing development

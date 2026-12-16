@@ -18,10 +18,10 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from tests.kick_evaluator import (
+from annotations.kick import load_kick_annotations as load_annotations
+from evaluation.kick import (
     EvaluationReport,
     evaluate_annotations,
-    load_annotations,
     load_detection_events,
     report_to_dict,
 )

@@ -32,6 +32,8 @@ class CollectionItem:
     annotation_status: str
     duplicate_content: bool = False
     new_file_location: bool = False
+    recording_group_id: int | None = None
+    recording_group_role: str | None = None
 
     @property
     def component_categories(self) -> tuple[str, ...]:

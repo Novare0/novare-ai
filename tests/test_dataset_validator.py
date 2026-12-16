@@ -142,6 +142,12 @@ class TestDatasetValidator(unittest.TestCase):
 
     def test_completely_valid_voice_dataset_passes(self):
         sample, _ = self.add_sample()
+        group = self.manager.create_recording_group(partition="development")
+        self.manager.associate_sample_with_recording_group(
+            sample.id,
+            group.id,
+            role="original",
+        )
         stored_sample = self.manager.get_sample(sample.id)
 
         report = self.validator.validate("voice", dataset_id="voice-fixture")
@@ -154,6 +160,8 @@ class TestDatasetValidator(unittest.TestCase):
         self.assertEqual(report.detector_annotation_coverage["covered_samples"], 1)
         self.assertIn("voice_annotation_coverage", self.issue_codes(report))
         self.assertEqual(report.partition_distribution["development"], 1)
+        self.assertEqual(report.recording_group_count, 1)
+        self.assertEqual(report.ungrouped_sample_count, 0)
         self.assertEqual(self.manager.get_sample(sample.id), stored_sample)
 
     def test_missing_audio_file_fails_integrity(self):
@@ -339,10 +347,12 @@ class TestDatasetValidator(unittest.TestCase):
         self.validator.export_json(report, output_path)
         exported = json.loads(output_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(exported["result"], "READY")
-        self.assertEqual(exported["validator_version"], "0.1.1")
+        self.assertEqual(exported["result"], "READY_WITH_WARNINGS")
+        self.assertEqual(exported["validator_version"], "0.2.0")
         self.assertIn("file_integrity", exported)
         self.assertIn("partition_distribution", exported)
+        self.assertIn("recording_group_partition_distribution", exported)
+        self.assertEqual(exported["ungrouped_sample_count"], 1)
         with self.assertRaises(FileExistsError):
             self.validator.export_json(report, output_path)
 
@@ -479,7 +489,7 @@ class TestDatasetValidator(unittest.TestCase):
 
         exported = json.loads(output_path.read_text(encoding="utf-8"))
         self.assertEqual(result, 0)
-        self.assertEqual(exported["result"], "READY")
+        self.assertEqual(exported["result"], "READY_WITH_WARNINGS")
         self.assertEqual(exported["detector"], "voice")
 
     def test_validation_does_not_change_catalog_records(self):

@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 import sys
 
-from tests.voice_evaluator import (
+from annotations.voice import load_voice_annotations
+from evaluation.voice import (
     evaluation_to_dict,
     evaluate_pcm_wav,
-    load_voice_annotations,
     write_evaluation_report,
 )
 

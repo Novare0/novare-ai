@@ -87,6 +87,20 @@ class CollectionMetadata:
 
 
 @dataclass(frozen=True)
+class RecordingGroup:
+    id: int
+    partition: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RecordingGroupMember:
+    sample_id: int
+    recording_group_id: int
+    role: str
+
+
+@dataclass(frozen=True)
 class FileIntegrity:
     sample_id: int
     path: str
@@ -273,19 +287,40 @@ class DatasetManager:
                 "SELECT version FROM dataset_schema LIMIT 1"
             ).fetchone()
             if existing_version is None:
+                connection.execute("BEGIN IMMEDIATE")
                 self._migrate_collection_schema(connection)
                 connection.execute(
                     "INSERT INTO dataset_schema(version) VALUES (2)"
                 )
+                version = 2
             elif existing_version["version"] == 1:
+                connection.execute("BEGIN IMMEDIATE")
                 self._migrate_collection_schema(connection)
                 connection.execute(
                     "UPDATE dataset_schema SET version = 2 WHERE version = 1"
                 )
-            elif existing_version["version"] != 2:
+                version = 2
+            else:
+                version = int(existing_version["version"])
+            if version == 2:
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                self._migrate_recording_lineage_schema(connection)
+                connection.execute(
+                    "UPDATE dataset_schema SET version = 3 WHERE version = 2"
+                )
+                version = 3
+            if version == 3:
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                self._migrate_recording_lineage_integrity_schema(connection)
+                connection.execute(
+                    "UPDATE dataset_schema SET version = 4 WHERE version = 3"
+                )
+            elif version != 4:
                 raise RuntimeError(
                     "Unsupported dataset database schema version "
-                    f"{existing_version['version']}."
+                    f"{version}."
                 )
 
     @staticmethod
@@ -326,6 +361,153 @@ class DatasetManager:
                 ),
                 updated_at TEXT NOT NULL
             )
+            """
+        )
+
+    @staticmethod
+    def _migrate_recording_lineage_schema(
+        connection: sqlite3.Connection,
+    ) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recording_groups (
+                id INTEGER PRIMARY KEY,
+                partition TEXT CHECK(
+                    partition IS NULL OR partition IN
+                    ('development', 'validation', 'test')
+                ),
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recording_group_members (
+                sample_id INTEGER PRIMARY KEY
+                    REFERENCES samples(id) ON DELETE CASCADE,
+                recording_group_id INTEGER NOT NULL
+                    REFERENCES recording_groups(id) ON DELETE RESTRICT,
+                role TEXT NOT NULL CHECK(role IN ('original', 'derived'))
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_recording_group_members_group
+            ON recording_group_members(recording_group_id)
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_partition_sync
+            AFTER UPDATE OF partition ON recording_groups
+            WHEN OLD.partition IS NOT NEW.partition
+            BEGIN
+                UPDATE samples
+                SET partition = NEW.partition
+                WHERE id IN (
+                    SELECT sample_id FROM recording_group_members
+                    WHERE recording_group_id = NEW.id
+                );
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_member_partition_guard
+            BEFORE INSERT ON recording_group_members
+            WHEN (
+                SELECT partition FROM samples WHERE id = NEW.sample_id
+            ) IS NOT (
+                SELECT partition FROM recording_groups
+                WHERE id = NEW.recording_group_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'recording group partition mismatch');
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_member_update_guard
+            BEFORE UPDATE ON recording_group_members
+            BEGIN
+                SELECT RAISE(ABORT, 'recording group membership is immutable');
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS grouped_sample_partition_guard
+            BEFORE UPDATE OF partition ON samples
+            WHEN EXISTS (
+                SELECT 1
+                FROM recording_group_members AS member
+                JOIN recording_groups AS recording_group
+                  ON recording_group.id = member.recording_group_id
+                WHERE member.sample_id = NEW.id
+                  AND NEW.partition IS NOT recording_group.partition
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'sample partition is controlled by its recording group');
+            END
+            """
+        )
+
+    @staticmethod
+    def _migrate_recording_lineage_integrity_schema(
+        connection: sqlite3.Connection,
+    ) -> None:
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_partition_state_guard
+            BEFORE UPDATE OF partition ON recording_groups
+            WHEN OLD.partition IS NOT NEW.partition
+             AND EXISTS (
+                SELECT 1
+                FROM recording_group_members AS member
+                JOIN collection_records AS collection
+                  ON collection.sample_id = member.sample_id
+                WHERE member.recording_group_id = OLD.id
+                  AND collection.state IN ('validated', 'ready')
+            )
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'recording group with validated or ready members cannot be reassigned'
+                );
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_delete_guard
+            BEFORE DELETE ON recording_groups
+            WHEN EXISTS (
+                SELECT 1
+                FROM recording_group_members
+                WHERE recording_group_id = OLD.id
+            )
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'recording group with members cannot be deleted'
+                );
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS recording_group_member_sample_cascade
+            AFTER DELETE ON samples
+            WHEN EXISTS (
+                SELECT 1
+                FROM recording_group_members
+                WHERE sample_id = OLD.id
+            )
+            BEGIN
+                DELETE FROM recording_group_members WHERE sample_id = OLD.id;
+            END
             """
         )
 
@@ -444,6 +626,8 @@ class DatasetManager:
         partition: str | None = None,
         validation_status: str = "unvalidated",
         collection_provenance: str | None = None,
+        recording_group_id: int | None = None,
+        lineage_role: str | None = None,
     ) -> RegistrationResult:
         """Register a PCM WAV path, or associate it with identical content."""
         path = Path(audio_path).expanduser().resolve()
@@ -461,8 +645,24 @@ class DatasetManager:
             if collection_provenance is None
             else validate_provenance(collection_provenance)
         )
+        group_membership: tuple[int, str] | None
+        if recording_group_id is None:
+            if lineage_role is not None:
+                raise ValueError(
+                    "lineage_role requires a recording_group_id."
+                )
+            group_membership = None
+        else:
+            group_membership = (
+                self._validate_identifier(
+                    recording_group_id,
+                    "recording_group_id",
+                ),
+                self._validate_recording_group_role(lineage_role),
+            )
 
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             existing_path = connection.execute(
                 "SELECT sample_id FROM sample_files WHERE path = ?",
                 (str(path),),
@@ -515,10 +715,35 @@ class DatasetManager:
                             f"partition {stored_partition!r}."
                         )
                     if stored_partition is None:
+                        member = connection.execute(
+                            """
+                            SELECT recording_group.partition
+                            FROM recording_group_members AS member
+                            JOIN recording_groups AS recording_group
+                              ON recording_group.id = member.recording_group_id
+                            WHERE member.sample_id = ?
+                            """,
+                            (sample_id,),
+                        ).fetchone()
+                        if (
+                            member is not None
+                            and member["partition"] != normalized_partition
+                        ):
+                            raise ValueError(
+                                "Duplicate audio content belongs to a "
+                                "recording group with a different partition."
+                            )
                         connection.execute(
                             "UPDATE samples SET partition = ? WHERE id = ?",
                             (normalized_partition, sample_id),
                         )
+
+            if group_membership is not None:
+                self._associate_sample_with_recording_group(
+                    connection,
+                    sample_id,
+                    *group_membership,
+                )
 
             collection_row = connection.execute(
                 "SELECT provenance, state FROM collection_records WHERE sample_id = ?",
@@ -731,20 +956,301 @@ class DatasetManager:
             )
         return samples
 
+    @staticmethod
+    def _validate_identifier(value: object, field: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{field} must be a positive integer.")
+        return value
+
+    @staticmethod
+    def _validate_recording_group_role(role: object) -> str:
+        if not isinstance(role, str) or role not in {"original", "derived"}:
+            raise ValueError("role must be 'original' or 'derived'.")
+        return role
+
+    @staticmethod
+    def _recording_group_from_row(row: sqlite3.Row) -> RecordingGroup:
+        return RecordingGroup(
+            id=int(row["id"]),
+            partition=row["partition"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _recording_group_member_from_row(
+        row: sqlite3.Row,
+    ) -> RecordingGroupMember:
+        return RecordingGroupMember(
+            sample_id=int(row["sample_id"]),
+            recording_group_id=int(row["recording_group_id"]),
+            role=row["role"],
+        )
+
+    def create_recording_group(
+        self,
+        *,
+        partition: str | None = None,
+    ) -> RecordingGroup:
+        normalized_partition = self._validate_partition(partition)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                INSERT INTO recording_groups(partition, created_at)
+                VALUES (?, ?)
+                """,
+                (normalized_partition, self._utc_now()),
+            )
+            row = connection.execute(
+                "SELECT * FROM recording_groups WHERE id = ?",
+                (int(cursor.lastrowid),),
+            ).fetchone()
+            return self._recording_group_from_row(row)
+
+    def get_recording_group(
+        self,
+        recording_group_id: int,
+    ) -> RecordingGroup | None:
+        group_id = self._validate_identifier(
+            recording_group_id,
+            "recording_group_id",
+        )
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM recording_groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
+        return None if row is None else self._recording_group_from_row(row)
+
+    def list_recording_groups(self) -> tuple[RecordingGroup, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM recording_groups ORDER BY id"
+            ).fetchall()
+        return tuple(self._recording_group_from_row(row) for row in rows)
+
+    def get_recording_group_member(
+        self,
+        sample_id: int,
+    ) -> RecordingGroupMember | None:
+        sample_id = self._validate_identifier(sample_id, "sample_id")
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT sample_id, recording_group_id, role
+                FROM recording_group_members WHERE sample_id = ?
+                """,
+                (sample_id,),
+            ).fetchone()
+        return (
+            None
+            if row is None
+            else self._recording_group_member_from_row(row)
+        )
+
+    def list_recording_group_members(
+        self,
+        recording_group_id: int | None = None,
+    ) -> tuple[RecordingGroupMember, ...]:
+        if recording_group_id is None:
+            query = """
+                SELECT sample_id, recording_group_id, role
+                FROM recording_group_members
+                ORDER BY recording_group_id, sample_id
+            """
+            parameters: tuple[object, ...] = ()
+        else:
+            group_id = self._validate_identifier(
+                recording_group_id,
+                "recording_group_id",
+            )
+            query = """
+                SELECT sample_id, recording_group_id, role
+                FROM recording_group_members
+                WHERE recording_group_id = ?
+                ORDER BY sample_id
+            """
+            parameters = (group_id,)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return tuple(
+            self._recording_group_member_from_row(row) for row in rows
+        )
+
+    @staticmethod
+    def _associate_sample_with_recording_group(
+        connection: sqlite3.Connection,
+        sample_id: int,
+        recording_group_id: int,
+        role: str,
+    ) -> RecordingGroupMember:
+        sample = connection.execute(
+            "SELECT partition FROM samples WHERE id = ?",
+            (sample_id,),
+        ).fetchone()
+        if sample is None:
+            raise KeyError(f"Unknown sample id: {sample_id}.")
+        recording_group = connection.execute(
+            "SELECT partition FROM recording_groups WHERE id = ?",
+            (recording_group_id,),
+        ).fetchone()
+        if recording_group is None:
+            raise KeyError(f"Unknown recording group id: {recording_group_id}.")
+
+        existing = connection.execute(
+            """
+            SELECT sample_id, recording_group_id, role
+            FROM recording_group_members WHERE sample_id = ?
+            """,
+            (sample_id,),
+        ).fetchone()
+        if existing is not None:
+            if (
+                int(existing["recording_group_id"]) == recording_group_id
+                and existing["role"] == role
+            ):
+                return DatasetManager._recording_group_member_from_row(existing)
+            raise ValueError(
+                "A sample can belong to only one recording group; "
+                "existing membership cannot be replaced implicitly."
+            )
+
+        sample_partition = sample["partition"]
+        group_partition = recording_group["partition"]
+        if (
+            sample_partition is not None
+            and group_partition is not None
+            and sample_partition != group_partition
+        ):
+            raise ValueError(
+                "Sample partition conflicts with the recording group partition."
+            )
+        if group_partition is None and sample_partition is not None:
+            raise ValueError(
+                "Assign a partition to the recording group explicitly before "
+                "associating an already-partitioned sample."
+            )
+        if group_partition is not None and sample_partition is None:
+            connection.execute(
+                "UPDATE samples SET partition = ? WHERE id = ?",
+                (group_partition, sample_id),
+            )
+
+        connection.execute(
+            """
+            INSERT INTO recording_group_members(
+                sample_id, recording_group_id, role
+            ) VALUES (?, ?, ?)
+            """,
+            (sample_id, recording_group_id, role),
+        )
+        return RecordingGroupMember(
+            sample_id=sample_id,
+            recording_group_id=recording_group_id,
+            role=role,
+        )
+
+    def associate_sample_with_recording_group(
+        self,
+        sample_id: int,
+        recording_group_id: int,
+        *,
+        role: str,
+    ) -> RecordingGroupMember:
+        sample_id = self._validate_identifier(sample_id, "sample_id")
+        group_id = self._validate_identifier(
+            recording_group_id,
+            "recording_group_id",
+        )
+        role_value = self._validate_recording_group_role(role)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return self._associate_sample_with_recording_group(
+                connection,
+                sample_id,
+                group_id,
+                role_value,
+            )
+
+    def set_recording_group_partition(
+        self,
+        recording_group_id: int,
+        partition: str | None,
+    ) -> RecordingGroup:
+        group_id = self._validate_identifier(
+            recording_group_id,
+            "recording_group_id",
+        )
+        normalized_partition = self._validate_partition(partition)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            group = connection.execute(
+                "SELECT partition FROM recording_groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
+            if group is None:
+                raise KeyError(f"Unknown recording group id: {group_id}.")
+            members = connection.execute(
+                """
+                SELECT s.id, s.partition, c.state
+                FROM recording_group_members AS member
+                JOIN samples AS s ON s.id = member.sample_id
+                LEFT JOIN collection_records AS c ON c.sample_id = s.id
+                WHERE member.recording_group_id = ?
+                """,
+                (group_id,),
+            ).fetchall()
+            if any(row["partition"] != group["partition"] for row in members):
+                raise ValueError(
+                    "Recording group has inconsistent member partitions; "
+                    "validate or repair the catalog before reassigning it."
+                )
+            if (
+                normalized_partition != group["partition"]
+                and any(row["state"] in {"validated", "ready"} for row in members)
+            ):
+                raise ValueError(
+                    "A recording group containing validated or ready items "
+                    "cannot be reassigned."
+                )
+            connection.execute(
+                "UPDATE recording_groups SET partition = ? WHERE id = ?",
+                (normalized_partition, group_id),
+            )
+            row = connection.execute(
+                "SELECT * FROM recording_groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
+            return self._recording_group_from_row(row)
+
     def set_partition(self, sample_id: int, partition: str | None) -> Sample:
         normalized_partition = self._validate_partition(partition)
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
                 """
-                SELECT s.partition, c.state
+                SELECT s.partition, c.state, member.recording_group_id,
+                       recording_group.partition AS group_partition
                 FROM samples s
                 LEFT JOIN collection_records c ON c.sample_id = s.id
+                LEFT JOIN recording_group_members AS member
+                  ON member.sample_id = s.id
+                LEFT JOIN recording_groups AS recording_group
+                  ON recording_group.id = member.recording_group_id
                 WHERE s.id = ?
                 """,
                 (sample_id,),
             ).fetchone()
             if current is None:
                 raise KeyError(f"Unknown sample id: {sample_id}.")
+            if (
+                current["recording_group_id"] is not None
+                and normalized_partition != current["group_partition"]
+            ):
+                raise ValueError(
+                    "A grouped sample's partition is controlled by its "
+                    "recording group; use set_recording_group_partition()."
+                )
             if (
                 current["state"] in {"validated", "ready"}
                 and normalized_partition != current["partition"]
@@ -923,13 +1429,18 @@ class DatasetManager:
             ).fetchall()
         return tuple(self._collection_metadata_from_row(row) for row in rows)
 
-    def _set_collection_state(
+    def transition_collection_state(
         self,
         sample_id: int,
         state: str,
         *,
         validated_for: str | None = None,
     ) -> CollectionMetadata:
+        """Atomically apply an allowed lifecycle transition to a collection item.
+
+        The existing lifecycle rules and state-specific integrity checks are
+        applied inside the same immediate SQLite transaction as the update.
+        """
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             return self._transition_collection_state(
